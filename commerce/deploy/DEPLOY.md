@@ -86,8 +86,10 @@ providers that authenticate by key, so a server IP change no longer breaks mail.
   * Resend: TXT `resend._domainkey.mail`, CNAME `rsend.mail` and CNAME `send.mail`. Verified in Resend.
   * ZeptoMail (Zoho CPaaS, India): TXT `23132014._domainkey.mail` and CNAME `bounce-zem.mail`.
 * `smtp.json` from `integration/smtp.resend-zeptomail.example.json`. `FailoverMailer` tries Resend, then ZeptoMail.
-  A provider is skipped only if it fails before accepting the message, so a buyer never gets two codes. Logs carry
-  the provider position and error type only.
+  It moves to the backup only after a definite failure (no connection, TLS or login failure, or an explicit SMTP
+  refusal). If the connection drops while or after the message body is sent, delivery is uncertain
+  (`MailDeliveryUncertain`): the backup is not tried, so a buyer never gets two codes, and the buyer can ask for a
+  new code after the normal cooldown. Logs carry the provider position and error type only.
 * Secrets, each 0400 and never in Git or chat: `smtp-password-resend` (a Resend key with sending access to
   `mail.sabpuja.com` only) and `smtp-password-zeptomail` (a ZeptoMail Send Mail token).
 * `commerce.json`: `mail_from` = `Sabpuja <noreply@mail.sabpuja.com>`.

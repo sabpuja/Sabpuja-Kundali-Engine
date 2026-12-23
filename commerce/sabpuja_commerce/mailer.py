@@ -84,23 +84,47 @@ class SmtpMailer:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         cls = _IPv4SMTP if self._ipv4 else smtplib.SMTP
         smtp = cls(host, port, local_hostname=self._ehlo, timeout=timeout)
+        state = {"data": False}
+        orig_data = smtp.data
+
+        def data(m):
+            state["data"] = True
+            return orig_data(m)
+        smtp.data = data
         try:
             smtp.starttls(context=ctx)     # raises if the server does not offer STARTTLS; never sent in clear
             if self._auth == "login":
                 smtp.login(username, password)
             smtp.send_message(msg)
+        except smtplib.SMTPResponseException:
+            raise                          # an explicit SMTP refusal (incl. DATA rejected): nothing was accepted
+        except Exception as exc:
+            if state["data"]:
+                # Lost connection or timeout once the message body was being sent: the server may have accepted it.
+                raise MailDeliveryUncertain(type(exc).__name__) from exc
+            raise
         finally:
-            # A failed QUIT after the message was accepted must not raise: FailoverMailer would then send it twice.
+            # A failed QUIT or close after the message was accepted must not raise: the send succeeded.
             try:
                 smtp.quit()
             except Exception:  # noqa: BLE001
-                smtp.close()
+                try:
+                    smtp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+class MailDeliveryUncertain(Exception):
+    """The connection failed while or after the message body was sent, so the provider may have accepted it.
+    FailoverMailer never passes such a message to another provider, so a buyer cannot get two codes; the buyer can
+    ask for a new code after the normal cooldown."""
 
 
 class FailoverMailer:
-    """Tries each mailer in order and stops at the first that accepts the message. A provider is skipped only when
-    it raised before accepting the message, so a buyer gets one code, not two. Only the provider's position and the
-    error type are logged, never the address or the code."""
+    """Tries each mailer in order and stops at the first that accepts the message. It moves to the next provider
+    only after a definite failure: no connection, TLS or login failure, or an explicit SMTP refusal. An uncertain
+    outcome (MailDeliveryUncertain) stops the chain. The same message object, with the same Message-ID, goes to
+    every provider tried. Only the provider's position and the error type are logged, never the address or code."""
 
     def __init__(self, mailers: list):
         if not mailers:
@@ -112,7 +136,10 @@ class FailoverMailer:
         for i, m in enumerate(self.mailers):
             try:
                 m.send(msg)
-            except Exception as exc:  # noqa: BLE001 - try the next provider
+            except MailDeliveryUncertain:
+                _log.warning("MAIL_DELIVERY_UNCERTAIN provider=%d; not trying another provider", i)
+                raise
+            except Exception as exc:  # noqa: BLE001 - definite failure: try the next provider
                 last = exc
                 if i + 1 < len(self.mailers):
                     _log.warning("MAIL_PROVIDER_FAILED provider=%d error=%s; trying provider=%d",

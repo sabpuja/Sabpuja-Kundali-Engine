@@ -19,6 +19,10 @@ class Recorder:
         Recorder.calls.append(("connect", host, port, local_hostname, timeout))
         self.starttls_ok = True
 
+    def data(self, m):
+        Recorder.calls.append(("data",))
+        return (250, b"queued")
+
     def __enter__(self):
         return self
 
@@ -33,6 +37,7 @@ class Recorder:
 
     def send_message(self, msg):
         Recorder.calls.append(("send", msg["To"]))
+        self.data(msg.as_bytes())   # like smtplib: MAIL and RCPT, then DATA
 
     def quit(self):
         Recorder.calls.append(("quit",))
@@ -54,14 +59,14 @@ class Modes(unittest.TestCase):
     def test_login_mode_uses_starttls_then_login(self):
         import ssl
         calls = self.send(mailer.SmtpMailer("mailpit", 1025, "qa", "synthetic-password"))
-        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "login", "send", "quit"])
+        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "login", "send", "data", "quit"])
         self.assertEqual(calls[1][1:], (ssl.CERT_REQUIRED, True, ssl.TLSVersion.TLSv1_2))
 
     def test_relay_mode_has_no_login_and_names_itself(self):
         m = mailer.SmtpMailer("smtp-relay.gmail.com", 587, auth="none", ehlo_name="kundali.example.com",
                               ipv4_only=True)
         calls = self.send(m, ipv4=True)
-        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "send", "quit"])
+        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "send", "data", "quit"])
         self.assertEqual(calls[0][1:4], ("smtp-relay.gmail.com", 587, "kundali.example.com"))
 
     def test_starttls_failure_never_sends_in_clear(self):
@@ -121,13 +126,72 @@ class Failover(unittest.TestCase):
         backup = mailer.MockMailer()
         with mock.patch("smtplib.SMTP", BadQuit):
             mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
-        self.assertEqual([c[0] for c in Recorder.calls][-2:], ["send", "close"])
+        self.assertEqual([c[0] for c in Recorder.calls][-3:], ["send", "data", "close"])
         self.assertEqual(backup.sent, [])
+
+    def test_failed_quit_and_failed_close_after_acceptance_is_not_a_failure(self):
+        class BadBoth(Recorder):
+            def quit(self):
+                raise mailer.smtplib.SMTPServerDisconnected("gone")
+
+            def close(self):
+                raise OSError("close failed")
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP", BadBoth):
+            mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+        self.assertEqual(backup.sent, [])
+
+    def test_lost_ack_after_data_is_uncertain_and_backup_not_invoked(self):
+        for err in (mailer.smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+                    TimeoutError("timed out"), ConnectionResetError("reset")):
+            class LostAck(Recorder):
+                def data(self, m, err=err):
+                    Recorder.calls.append(("data",))
+                    raise err          # the body went out; the final 250 never arrived
+            Recorder.calls = []
+            backup = mailer.MockMailer()
+            with mock.patch("smtplib.SMTP", LostAck), \
+                    self.assertLogs("sabpuja_commerce.mailer", "WARNING") as logs, \
+                    self.assertRaises(mailer.MailDeliveryUncertain):
+                mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+            self.assertEqual(backup.sent, [], err)
+            text = "\n".join(logs.output)
+            self.assertIn("MAIL_DELIVERY_UNCERTAIN provider=0", text)
+            for secret in ("buyer@example.invalid", "123456"):
+                self.assertNotIn(secret, text)
+
+    def test_disconnect_before_data_is_definite_and_backup_sends_once(self):
+        class DropBeforeData(Recorder):
+            def send_message(self, msg):
+                raise mailer.smtplib.SMTPServerDisconnected("closed before MAIL FROM")
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP", DropBeforeData), self.assertLogs("sabpuja_commerce.mailer", "WARNING"):
+            mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+        self.assertEqual(len(backup.sent), 1)
+
+    def test_primary_unreachable_backup_sends_once_with_same_message_id(self):
+        def unreachable(*a, **k):
+            raise ConnectionRefusedError("refused")
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP", unreachable), self.assertLogs("sabpuja_commerce.mailer", "WARNING"):
+            mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+        self.assertEqual(len(backup.sent), 1)
+        self.assertEqual(backup.sent[0]["Message-ID"], MSG["Message-ID"])
+
+    def test_recipient_refused_goes_to_backup(self):
+        class Refuse(Recorder):
+            def send_message(self, msg):
+                raise mailer.smtplib.SMTPRecipientsRefused({"buyer@example.invalid": (550, b"no")})
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP", Refuse), self.assertLogs("sabpuja_commerce.mailer", "WARNING") as logs:
+            mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+        self.assertEqual(len(backup.sent), 1)
+        self.assertNotIn("buyer@example.invalid", "\n".join(logs.output))
 
     def test_refused_message_goes_to_backup(self):
         class Refuse(Recorder):
-            def send_message(self, msg):
-                raise mailer.smtplib.SMTPDataError(554, b"rejected")
+            def data(self, m):
+                raise mailer.smtplib.SMTPDataError(554, b"rejected")   # explicit refusal: nothing accepted
         backup = mailer.MockMailer()
         with mock.patch("smtplib.SMTP", Refuse), self.assertLogs("sabpuja_commerce.mailer", "WARNING"):
             mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
@@ -136,6 +200,70 @@ class Failover(unittest.TestCase):
     def test_empty_list_refused(self):
         with self.assertRaises(ValueError):
             mailer.FailoverMailer([])
+
+
+class RealSmtplibAckLoss(unittest.TestCase):
+    """Real smtplib against a scripted local server that reads the whole message after DATA and then drops the
+    connection without the final 250. STARTTLS is stubbed (no certificate on 127.0.0.1); everything else is real."""
+
+    def serve(self, drop_after_data: bool):
+        import threading
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        seen = {"messages": 0}
+
+        def run():
+            conn, _ = srv.accept()
+            f = conn.makefile("rwb")
+            def say(line):
+                f.write(line + b"\r\n")
+                f.flush()
+            say(b"220 test")
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                cmd = line[:4].upper()
+                if cmd in (b"EHLO", b"HELO"):
+                    say(b"250 test")
+                elif cmd == b"DATA":
+                    say(b"354 go")
+                    while f.readline() not in (b".\r\n", b""):
+                        pass
+                    seen["messages"] += 1
+                    if drop_after_data:
+                        conn.close()    # accepted, but the 250 is lost
+                        break
+                    say(b"250 queued")
+                elif cmd == b"QUIT":
+                    say(b"221 bye")
+                    break
+                else:
+                    say(b"250 ok")
+            conn.close()
+            srv.close()
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return srv.getsockname()[1], seen, t
+
+    def test_ack_loss_is_uncertain_and_no_second_provider(self):
+        port, seen, t = self.serve(drop_after_data=True)
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP.starttls", lambda self, context=None: (220, b"ok")), \
+                self.assertLogs("sabpuja_commerce.mailer", "WARNING"), \
+                self.assertRaises(mailer.MailDeliveryUncertain):
+            mailer.FailoverMailer([mailer.SmtpMailer("127.0.0.1", port, auth="none", timeout=5), backup]).send(MSG)
+        t.join(5)
+        self.assertEqual((seen["messages"], len(backup.sent)), (1, 0))
+
+    def test_normal_acceptance_sends_once(self):
+        port, seen, t = self.serve(drop_after_data=False)
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP.starttls", lambda self, context=None: (220, b"ok")):
+            mailer.FailoverMailer([mailer.SmtpMailer("127.0.0.1", port, auth="none", timeout=5), backup]).send(MSG)
+        t.join(5)
+        self.assertEqual((seen["messages"], len(backup.sent)), (1, 0))
 
 
 class Headers(unittest.TestCase):
