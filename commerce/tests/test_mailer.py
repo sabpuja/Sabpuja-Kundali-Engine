@@ -34,6 +34,12 @@ class Recorder:
     def send_message(self, msg):
         Recorder.calls.append(("send", msg["To"]))
 
+    def quit(self):
+        Recorder.calls.append(("quit",))
+
+    def close(self):
+        Recorder.calls.append(("close",))
+
 
 class Modes(unittest.TestCase):
     def setUp(self):
@@ -48,14 +54,14 @@ class Modes(unittest.TestCase):
     def test_login_mode_uses_starttls_then_login(self):
         import ssl
         calls = self.send(mailer.SmtpMailer("mailpit", 1025, "qa", "synthetic-password"))
-        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "login", "send"])
+        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "login", "send", "quit"])
         self.assertEqual(calls[1][1:], (ssl.CERT_REQUIRED, True, ssl.TLSVersion.TLSv1_2))
 
     def test_relay_mode_has_no_login_and_names_itself(self):
         m = mailer.SmtpMailer("smtp-relay.gmail.com", 587, auth="none", ehlo_name="kundali.example.com",
                               ipv4_only=True)
         calls = self.send(m, ipv4=True)
-        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "send"])
+        self.assertEqual([c[0] for c in calls], ["connect", "starttls", "send", "quit"])
         self.assertEqual(calls[0][1:4], ("smtp-relay.gmail.com", 587, "kundali.example.com"))
 
     def test_starttls_failure_never_sends_in_clear(self):
@@ -82,6 +88,56 @@ class Modes(unittest.TestCase):
         self.assertEqual(seen, [socket.AF_INET])
 
 
+class Failover(unittest.TestCase):
+    """KUN-MAIL-FAILOVER-001: Resend first, ZeptoMail as backup."""
+
+    def test_first_provider_used_when_it_works(self):
+        a, b = mailer.MockMailer(), mailer.MockMailer()
+        mailer.FailoverMailer([a, b]).send(MSG)
+        self.assertEqual((len(a.sent), len(b.sent)), (1, 0))
+
+    def test_backup_used_when_primary_fails_and_log_has_no_address_or_code(self):
+        a, b = mailer.MockMailer(fail=True), mailer.MockMailer()
+        with self.assertLogs("sabpuja_commerce.mailer", "WARNING") as logs:
+            mailer.FailoverMailer([a, b]).send(MSG)
+        self.assertEqual(len(b.sent), 1)
+        text = "\n".join(logs.output)
+        self.assertIn("MAIL_PROVIDER_FAILED provider=0 error=OSError", text)
+        self.assertIn("MAIL_SENT_BY_FALLBACK provider=1", text)
+        for secret in ("buyer@example.invalid", "123456"):
+            self.assertNotIn(secret, text)
+
+    def test_all_failing_raises_last_error(self):
+        class Boom(mailer.MockMailer):
+            def send(self, msg):
+                raise TimeoutError("backup down")
+        with self.assertLogs("sabpuja_commerce.mailer", "WARNING"), self.assertRaises(TimeoutError):
+            mailer.FailoverMailer([mailer.MockMailer(fail=True), Boom()]).send(MSG)
+
+    def test_failed_quit_after_acceptance_is_not_a_failure(self):
+        class BadQuit(Recorder):
+            def quit(self):
+                raise mailer.smtplib.SMTPServerDisconnected("gone")
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP", BadQuit):
+            mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+        self.assertEqual([c[0] for c in Recorder.calls][-2:], ["send", "close"])
+        self.assertEqual(backup.sent, [])
+
+    def test_refused_message_goes_to_backup(self):
+        class Refuse(Recorder):
+            def send_message(self, msg):
+                raise mailer.smtplib.SMTPDataError(554, b"rejected")
+        backup = mailer.MockMailer()
+        with mock.patch("smtplib.SMTP", Refuse), self.assertLogs("sabpuja_commerce.mailer", "WARNING"):
+            mailer.FailoverMailer([mailer.SmtpMailer("smtp.resend.com", 587, "resend", "k"), backup]).send(MSG)
+        self.assertEqual(len(backup.sent), 1)
+
+    def test_empty_list_refused(self):
+        with self.assertRaises(ValueError):
+            mailer.FailoverMailer([])
+
+
 class Headers(unittest.TestCase):
     def test_date_and_message_id_in_sender_domain(self):
         from email.utils import parsedate_to_datetime
@@ -106,6 +162,25 @@ class FromConfig(unittest.TestCase):
             m = mailer.from_config(login)
             self.assertEqual((m._auth, m._args[3]), ("login", "synthetic-password"))
             self.assertNotIn("synthetic-password", repr(m.__dict__.get("_auth")))
+
+    def test_resend_zeptomail_example_builds_in_order(self):
+        root = Path(__file__).resolve().parents[1] / "integration"
+        cfg = json.loads((root / "smtp.resend-zeptomail.example.json").read_text())
+        with tempfile.TemporaryDirectory() as d:
+            for i, p in enumerate(cfg["providers"]):
+                (Path(d) / f"pw{i}").write_text(f"synthetic-key-{i}\n")
+                p["password_file"] = str(Path(d) / f"pw{i}")
+            m = mailer.from_config(cfg)
+        self.assertIsInstance(m, mailer.FailoverMailer)
+        self.assertEqual([(x._args[0], x._args[2], x._args[3], x._auth) for x in m.mailers],
+                         [("smtp.resend.com", "resend", "synthetic-key-0", "login"),
+                          ("smtp.zeptomail.in", "emailapikey", "synthetic-key-1", "login")])
+
+    def test_bad_provider_lists_refused(self):
+        for cfg in ({"providers": []}, {"providers": "smtp.resend.com"},
+                    {"host": "x.example", "port": 587, "providers": [{"host": "y", "port": 587, "auth": "none"}]}):
+            with self.assertRaises(ValueError, msg=cfg):
+                mailer.from_config(cfg)
 
     def test_relay_reads_no_password_file(self):
         m = mailer.from_config({"host": "smtp-relay.gmail.com", "port": 587, "auth": "none",

@@ -76,6 +76,26 @@ The old `shopify-admin-token` file is no longer read; delete it after cutover.
 
 ## Transactional e-mail
 
+### Resend with ZeptoMail as backup (KUN-MAIL-FAILOVER-001, proposed for QA; owner approval needed)
+
+The Google relay stopped accepting the new server address (`179.66.148.98`). This replaces it with two SMTP
+providers that authenticate by key, so a server IP change no longer breaks mail.
+
+* Domain `mail.sabpuja.com`, set up on 2026-12-23 at Namecheap (only new records under `mail`; Google, Shopify and
+  server records unchanged):
+  * Resend: TXT `resend._domainkey.mail`, CNAME `rsend.mail` and CNAME `send.mail`. Verified in Resend.
+  * ZeptoMail (Zoho CPaaS, India): TXT `23132014._domainkey.mail` and CNAME `bounce-zem.mail`.
+* `smtp.json` from `integration/smtp.resend-zeptomail.example.json`. `FailoverMailer` tries Resend, then ZeptoMail.
+  A provider is skipped only if it fails before accepting the message, so a buyer never gets two codes. Logs carry
+  the provider position and error type only.
+* Secrets, each 0400 and never in Git or chat: `smtp-password-resend` (a Resend key with sending access to
+  `mail.sabpuja.com` only) and `smtp-password-zeptomail` (a ZeptoMail Send Mail token).
+* `commerce.json`: `mail_from` = `Sabpuja <noreply@mail.sabpuja.com>`.
+* Before any switch: ZeptoMail must finish domain verification and its account review; send a QA code through
+  each provider (block Resend once to force the backup) to a Gmail and an Outlook inbox the owner controls, and
+  check SPF, DKIM and DMARC pass.
+* Rollback: put the previous `smtp.json` and `mail_from` back and restart commerce. The DNS records can stay.
+
 * QA: Mailpit through `integration/compose.qa-mailpit.example.yml` (`smtp.json` with `auth: "login"`).
 * **Production (owner, 2026-11-10): Google Workspace SMTP relay.** The relay rule is "Sabpuja Kundali Transactional
   Email", IP-authorised for `2.25.245.64`, with TLS required and no SMTP AUTH. Use

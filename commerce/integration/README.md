@@ -10,6 +10,7 @@ customer-facing host; each of those still needs the owner's explicit go-ahead.
 | `shopify.app.toml.example` | App configuration: `read_orders` and `read_products`, webhook API version `2026-10`, the three subscriptions with trimmed payloads |
 | `commerce.qa-store.example.json` | Commerce settings for the QA store (live re-check on, test orders allowed, wording switch OFF) |
 | `smtp.example.json` | Transactional SMTP for claim codes |
+| `smtp.resend-zeptomail.example.json` | Resend first, ZeptoMail as automatic backup (KUN-MAIL-FAILOVER-001) |
 | `Caddyfile.staging.example` | Isolated HTTPS staging host: webhook open to Shopify, everything else limited to the QA team |
 | `order-confirmation-snippet.liquid` | Claim link for the order confirmation e-mail (no personal data in the URL) |
 | `validate_graphql.py` | Offline validation of both GraphQL operations and the three topics against Shopify's published schema |

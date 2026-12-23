@@ -1,0 +1,17 @@
+{
+  "_comment": "TEMPLATE. Resend first, Zoho ZeptoMail as automatic backup; both send for the verified domain mail.sabpuja.com, so mail_from in commerce.json is 'Sabpuja <noreply@mail.sabpuja.com>'. Each password file (0400) holds a send-only key: a Resend API key with 'Sending access' limited to mail.sabpuja.com, and a ZeptoMail 'Send Mail token' for agent_1. Confirm the ZeptoMail host on the agent's SMTP page (India accounts use smtp.zeptomail.in). Login codes only; no marketing.",
+  "providers": [
+    {
+      "host": "smtp.resend.com",
+      "port": 587,
+      "username": "resend",
+      "password_file": "/run/sabpuja/smtp-password-resend"
+    },
+    {
+      "host": "smtp.zeptomail.in",
+      "port": 587,
+      "username": "emailapikey",
+      "password_file": "/run/sabpuja/smtp-password-zeptomail"
+    }
+  ]
+}

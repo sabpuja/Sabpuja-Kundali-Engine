@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+import logging
 import re
 import smtplib
 import socket
@@ -10,6 +11,7 @@ import ssl
 import threading
 
 SUBJECT = "Your Sabpuja Janam Kundali access code"
+_log = logging.getLogger(__name__)
 
 
 def compose(sender: str, to: str, order_number: int, code: str, ttl_minutes: int) -> EmailMessage:
@@ -81,15 +83,48 @@ class SmtpMailer:
         ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         cls = _IPv4SMTP if self._ipv4 else smtplib.SMTP
-        with cls(host, port, local_hostname=self._ehlo, timeout=timeout) as smtp:
+        smtp = cls(host, port, local_hostname=self._ehlo, timeout=timeout)
+        try:
             smtp.starttls(context=ctx)     # raises if the server does not offer STARTTLS; never sent in clear
             if self._auth == "login":
                 smtp.login(username, password)
             smtp.send_message(msg)
+        finally:
+            # A failed QUIT after the message was accepted must not raise: FailoverMailer would then send it twice.
+            try:
+                smtp.quit()
+            except Exception:  # noqa: BLE001
+                smtp.close()
 
 
-def from_config(cfg: dict) -> SmtpMailer:
-    """Build the mailer from smtp.json. A password is read from `password_file` only for auth "login"."""
+class FailoverMailer:
+    """Tries each mailer in order and stops at the first that accepts the message. A provider is skipped only when
+    it raised before accepting the message, so a buyer gets one code, not two. Only the provider's position and the
+    error type are logged, never the address or the code."""
+
+    def __init__(self, mailers: list):
+        if not mailers:
+            raise ValueError("failover needs at least one provider")
+        self.mailers = list(mailers)
+
+    def send(self, msg: EmailMessage) -> None:
+        last: Exception | None = None
+        for i, m in enumerate(self.mailers):
+            try:
+                m.send(msg)
+            except Exception as exc:  # noqa: BLE001 - try the next provider
+                last = exc
+                if i + 1 < len(self.mailers):
+                    _log.warning("MAIL_PROVIDER_FAILED provider=%d error=%s; trying provider=%d",
+                                 i, type(exc).__name__, i + 1)
+                continue
+            if i:
+                _log.warning("MAIL_SENT_BY_FALLBACK provider=%d", i)
+            return
+        raise last
+
+
+def _one(cfg: dict) -> SmtpMailer:
     auth = cfg.get("auth", "login")
     password = ""
     if auth == "login":
@@ -97,3 +132,15 @@ def from_config(cfg: dict) -> SmtpMailer:
             password = fh.read().strip()
     return SmtpMailer(cfg["host"], int(cfg["port"]), cfg.get("username", ""), password, auth=auth,
                       ehlo_name=cfg.get("ehlo_name"), ipv4_only=bool(cfg.get("ipv4_only", False)))
+
+
+def from_config(cfg: dict):
+    """Build the mailer from smtp.json. A password is read from `password_file` only for auth "login".
+
+    smtp.json is either one provider (host, port, ...) or {"providers": [primary, backup, ...]}, tried in order."""
+    if "providers" in cfg:
+        providers = cfg["providers"]
+        if not isinstance(providers, list) or not providers or "host" in cfg:
+            raise ValueError("smtp providers must be a non-empty list, without a top-level host")
+        return FailoverMailer([_one(p) for p in providers])
+    return _one(cfg)

@@ -93,7 +93,8 @@ def main(argv=None) -> int:
                         help="listen address (default loopback). Compose passes the container's fixed address on "
                              "the internal backend network, which only the gateway shares")
     parser.add_argument("--smtp-config", help="JSON with host, port and auth (login: username, password_file; "
-                                              "none: IP-authorised relay), optional ehlo_name and ipv4_only")
+                                              "none: IP-authorised relay), optional ehlo_name and ipv4_only; or "
+                                              "{\"providers\": [...]} of such entries, tried in order")
     parser.add_argument("--reconcile-once", action="store_true",
                         help="re-check every active entitlement with Shopify once, print counts and exit")
     parser.add_argument("--recover-order", type=int, metavar="ORDER_ID",
