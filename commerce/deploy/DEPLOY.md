@@ -94,6 +94,9 @@ providers that authenticate by key, so a server IP change no longer breaks mail.
 * Before any switch: ZeptoMail must finish domain verification and its account review; send a QA code through
   each provider (block Resend once to force the backup) to a Gmail and an Outlook inbox the owner controls, and
   check SPF, DKIM and DMARC pass.
+* Production order (owner, 2026-12-23): ZeptoMail first, Resend as backup, which means the same template with
+  the two `providers` entries swapped. QA starts on Resend alone until ZeptoMail is verified. Changing production
+  remains a separate owner approval.
 * Rollback: put the previous `smtp.json` and `mail_from` back and restart commerce. The DNS records can stay.
 
 * QA: Mailpit through `integration/compose.qa-mailpit.example.yml` (`smtp.json` with `auth: "login"`).
